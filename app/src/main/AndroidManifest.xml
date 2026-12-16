@@ -14,5 +14,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".FirstCameraService" android:exported="false" android:process=":camera1" />
+        <service android:name=".SecondCameraService" android:exported="false" android:process=":camera2" />
+        <service android:name=".ThirdCameraService" android:exported="false" android:process=":camera3" />
     </application>
 </manifest>

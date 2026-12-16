@@ -38,6 +38,6 @@ session_…/
   camera_3/<sdk-take>/…
 ```
 
-The SDK adds an AAC track when a compatible camera supplies audio. The per-camera frame timings remain in the SDK sidecars. The session manifest's first host receipt time helps diagnose startup latency. It is not a hardware exposure timestamp or a shared clock. Camera roles can be associated later using the serial numbers in the manifest.
+The SDK adds an AAC track when a compatible camera supplies audio. Each camera has its own capture process and keeps its startup footage. After all cameras deliver a recordable frame, the app writes a shared start marker to the session manifest in the phone's elapsed realtime clock. Each camera's `host_frame_times.csv` records frame indices and phone receipt times on that clock. For exposure timing, use the SDK's frame timestamp sidecars with a verified camera clock alignment. Camera roles can be associated later using the serial numbers in the manifest.
 
 A disconnected or stalled camera is reported in the app and flagged in the manifest. Stop and save to keep the usable footage from the remaining cameras.
