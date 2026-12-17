@@ -36,7 +36,7 @@ abstract class CameraCaptureService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var startJob: Job? = null
     private var finishJob: Job? = null
-    private var capture: CameraRecording? = null
+    @Volatile private var capture: CameraRecording? = null
     private var destroyed = false
 
     private val commands = Messenger(Handler(Looper.getMainLooper()) { message ->
@@ -54,9 +54,12 @@ abstract class CameraCaptureService : Service() {
                                 probeEnabled = data.getBoolean(PROBE),
                                 onStatus = { detail -> client.sendText(STATUS, detail) },
                                 onFailure = { detail -> client.sendText(FAILED, detail) },
-                                onReady = { client.sendText(READY) },
+                                onReady = { client.sendTime(READY, it) },
+                                onCandidate = { client.sendTime(CANDIDATE, it) },
+                                onRecording = { client.sendTime(RECORDING, it) },
                             )
                             capture = recording
+
                             recording.start()
                         } catch (error: CancellationException) {
                             throw error
@@ -66,6 +69,14 @@ abstract class CameraCaptureService : Service() {
                         }
                     }
                 }
+                true
+            }
+            ARM -> {
+                capture?.arm(message.data.getLong(TIME))
+                true
+            }
+            COMMIT -> {
+                capture?.commit(message.data.getLong(TIME))
                 true
             }
             STOP -> {
@@ -111,11 +122,14 @@ internal class CameraWorker(
     val usbName: String,
     val folder: File,
     private val onStatus: (String) -> Unit,
+    private val onCandidate: (Long) -> Unit,
+    private val onFailure: (Throwable) -> Unit,
 ) {
     val label = "Camera ${index + 1}"
     private val serviceClass = SERVICES[index]
     private val connected = CompletableDeferred<Messenger>()
-    private val ready = CompletableDeferred<Unit>()
+    private val ready = CompletableDeferred<Long>()
+    private val recording = CompletableDeferred<Long>()
     private val finished = CompletableDeferred<String?>()
     @Volatile var problem: String? = null
         private set
@@ -125,7 +139,9 @@ internal class CameraWorker(
         val text = message.data.getString(TEXT)
         when (message.what) {
             STATUS -> if (problem == null && text != null) onStatus(text)
-            READY -> ready.complete(Unit)
+            READY -> ready.complete(message.data.getLong(TIME))
+            CANDIDATE -> onCandidate(message.data.getLong(TIME))
+            RECORDING -> recording.complete(message.data.getLong(TIME))
             FAILED -> fail(text ?: "The capture process failed.")
             FINISHED -> finished.complete(text)
         }
@@ -149,7 +165,7 @@ internal class CameraWorker(
         }
     }
 
-    suspend fun start(probe: Boolean) {
+    suspend fun start(probe: Boolean): Long {
         bound = context.bindService(Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE)
         check(bound) { "Could not bind the capture process for $label." }
         val payload = Bundle().apply {
@@ -158,7 +174,16 @@ internal class CameraWorker(
             putBoolean(PROBE, probe)
         }
         send(connected.await(), START, payload)
-        ready.await()
+        return ready.await()
+    }
+
+    suspend fun arm(deadlineNs: Long) {
+        send(connected.await(), ARM, timePayload(deadlineNs))
+    }
+
+    suspend fun commit(firstFrameNs: Long): Long {
+        send(connected.await(), COMMIT, timePayload(firstFrameNs))
+        return recording.await()
     }
 
     @Synchronized
@@ -166,8 +191,11 @@ internal class CameraWorker(
         if (problem == null) {
             problem = detail
             onStatus(detail)
+            onFailure(IllegalStateException("$label — $detail"))
         }
-        ready.completeExceptionally(IllegalStateException("$label — $detail"))
+        val error = IllegalStateException("$label — $detail")
+        ready.completeExceptionally(error)
+        recording.completeExceptionally(error)
     }
 
     suspend fun stop(): JSONObject? {
@@ -204,6 +232,16 @@ private fun Messenger.sendText(code: Int, value: String? = null) {
     }
 }
 
+private fun timePayload(timestamp: Long) = Bundle().apply { putLong(TIME, timestamp) }
+
+private fun Messenger.sendTime(code: Int, timestamp: Long) {
+    try {
+        send(Message.obtain(null, code).apply { data = timePayload(timestamp) })
+    } catch (_: RemoteException) {
+        // The activity process can disappear while a worker is closing.
+    }
+}
+
 private const val START = 1
 private const val STOP = 2
 private const val STATUS = 3
@@ -214,3 +252,8 @@ private const val TEXT = "text"
 private const val USB_NAME = "usb_name"
 private const val FOLDER = "folder"
 private const val PROBE = "probe"
+private const val ARM = 7
+private const val CANDIDATE = 8
+private const val COMMIT = 9
+private const val RECORDING = 10
+private const val TIME = "time_ns"

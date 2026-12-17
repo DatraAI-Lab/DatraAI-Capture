@@ -38,6 +38,7 @@ kotlin {
 
 dependencies {
     implementation(files("libs/trinet-sdk-0.5.3.aar"))
+    implementation("androidx.media3:media3-transformer:1.5.1")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")

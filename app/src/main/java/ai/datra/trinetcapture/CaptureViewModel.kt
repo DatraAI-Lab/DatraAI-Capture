@@ -6,6 +6,8 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.SystemClock
+import android.util.AtomicFile
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import com.panoculon.trinet.sdk.device.DeviceDiscovery
 import kotlinx.coroutines.CancellationException
@@ -18,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,8 +38,6 @@ import java.io.File
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.util.zip.Deflater
-import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 enum class CapturePhase { IDLE, STARTING, RECORDING, SAVING }
@@ -69,7 +70,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         scope.launch {
-            val saved = root.listFiles().orEmpty().filter { File(it, "session.json").isFile }
+            val saved = root.listFiles().orEmpty().filter(::recoverSavedTake)
             mutableUi.update { it.copy(takes = (it.takes + saved).distinct().sortedByDescending(File::getName)) }
             while (true) {
                 val connected = cameras()
@@ -124,38 +125,61 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                     check(!folder.exists() && folder.mkdirs()) { "Unable to create the recording folder." }
                     val newTake = Take(folder, requestedAt)
                     take = newTake
+                    val candidates = Channel<Pair<Int, Long>>(Channel.UNLIMITED)
                     for ((index, device) in attached.withIndex()) {
                         val cameraFolder = File(folder, "camera_${index + 1}")
                         check(cameraFolder.mkdir()) { "Unable to create ${cameraFolder.name}." }
                         val usbName = device.deviceName
-                        newTake.cameras += CameraWorker(context, index, usbName, cameraFolder) { detail ->
-                            updateCamera(usbName, detail)
-                        }
+                        newTake.cameras += CameraWorker(
+                            context, index, usbName, cameraFolder,
+                            onStatus = { detail -> updateCamera(usbName, detail) },
+                            onCandidate = { timestamp -> candidates.trySend(index to timestamp) },
+                            onFailure = { error -> candidates.close(error) },
+                        )
                     }
 
-                    coroutineScope {
-                        newTake.cameras.map { camera ->
-                            async {
-                                val ready = withTimeoutOrNull(START_TIMEOUT_MS) {
-                                    camera.start(probe = attached.size == 1)
-                                    true
-                                } == true
-                                if (!ready) {
-                                    val detail = "Timed out waiting for the first recordable H.264 frame."
-                                    camera.fail(detail)
-                                    error("${camera.label} — $detail")
+                    try {
+                        val firstFrames = coroutineScope {
+                            newTake.cameras.map { camera ->
+                                async {
+                                    withTimeoutOrNull(START_TIMEOUT_MS) {
+                                        camera.start(probe = attached.size == 1)
+                                    } ?: error("${camera.label} did not deliver video before the startup timeout.")
                                 }
+                            }.awaitAll()
+                        }
+                        val baseCamera = firstFrames.indices.maxBy { firstFrames[it] }
+                        val deadlineNs = SystemClock.elapsedRealtimeNanos() + WARMUP_MS * 1_000_000L
+                        newTake.warmupDeadlineNs = deadlineNs
+                        newTake.cameras.forEach { it.arm(deadlineNs) }
+                        mutableUi.update {
+                            it.copy(message = "All cameras receiving video. Warming up for 5 seconds…")
+                        }
+                        val match = awaitStartMatch(candidates, newTake, baseCamera, deadlineNs)
+                        newTake.startMatch = match
+                        val actualStarts = withTimeoutOrNull(START_TIMEOUT_MS) {
+                            coroutineScope {
+                                newTake.cameras.mapIndexed { index, camera ->
+                                    async { camera.commit(match.timestamps[index]) }
+                                }.awaitAll()
                             }
-                        }.awaitAll()
+                        } ?: error("Timed out saving the matched starting frames.")
+                        check(actualStarts == match.timestamps) { "A recorder did not start on its matched frame." }
+                        newTake.startedHostNs = match.timestamps[match.baseCamera]
+                    } finally {
+                        candidates.cancel()
                     }
-                    newTake.cameras.firstOrNull { it.problem != null }?.let { camera ->
-                        error("${camera.label} — ${camera.problem}")
-                    }
-                    newTake.startedHostNs = SystemClock.elapsedRealtimeNanos()
                     activeTake = newTake
-                    mutableUi.update {
-                        it.copy(phase = CapturePhase.RECORDING, message = "Recording ${newTake.cameras.size} cameras")
+                    val match = checkNotNull(newTake.startMatch)
+                    val cameraCount = newTake.cameras.size
+                    val countLabel = if (cameraCount == 1) "1 camera" else "$cameraCount cameras"
+                    val detail = if (match.skewNs > TARGET_START_SKEW_NS) {
+                        val skewMs = (match.skewNs + 999_999L) / 1_000_000L
+                        "Recording $countLabel. Starting frames are up to $skewMs ms apart."
+                    } else {
+                        "Recording $countLabel"
                     }
+                    mutableUi.update { it.copy(phase = CapturePhase.RECORDING, message = detail) }
                 } catch (error: Exception) {
                     val detail = reason(error)
                     val incomplete = withContext(NonCancellable) {
@@ -172,6 +196,47 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    private suspend fun awaitStartMatch(
+        candidates: Channel<Pair<Int, Long>>,
+        take: Take,
+        baseCamera: Int,
+        warmupEndNs: Long,
+    ): StartFrameMatch {
+        val timestamps = List(take.cameras.size) { mutableListOf<Long>() }
+        var searchEndNs = warmupEndNs + ALIGN_TIMEOUT_MS * 1_000_000L
+        var best: StartFrameMatch? = null
+        try {
+            while (true) {
+                val remainingNs = searchEndNs - SystemClock.elapsedRealtimeNanos()
+                if (remainingNs <= 0L) break
+                val (camera, timestamp) = withTimeoutOrNull((remainingNs + 999_999L) / 1_000_000L) {
+                    candidates.receive()
+                } ?: break
+                if (timestamp < warmupEndNs) continue
+                if (timestamps.all { it.isEmpty() }) {
+                    mutableUi.update { it.copy(message = "Finding the closest starting keyframes…") }
+                }
+                timestamps[camera].add(timestamp)
+                val match = matchStartFrames(timestamps, baseCamera) ?: continue
+                if (match.skewNs == 0L) return match
+                if (best == null) {
+                    // Once every camera has a usable start, allow one more typical GOP
+                    // to find a closer set without holding up recording indefinitely.
+                    val settleEndNs = SystemClock.elapsedRealtimeNanos() + MATCH_SETTLE_MS * 1_000_000L
+                    searchEndNs = minOf(searchEndNs, settleEndNs)
+                }
+                best = match
+            }
+        } finally {
+            take.startCandidateCounts = timestamps.map { it.size }
+        }
+        return best ?: error(
+            "No recordable starting keyframe from " +
+                take.cameras.filterIndexed { index, _ -> timestamps[index].isEmpty() }.joinToString { it.label } +
+                " after the warm-up.",
+        )
     }
 
     fun stop() {
@@ -191,6 +256,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 phase = CapturePhase.IDLE,
                 message = when {
                     saved == null -> "Session manifest could not be saved. Camera files may still exist."
+                    take.trimFailed -> "Saved original recordings. Start trimming failed. See session.json."
                     problem -> "Saved a take that needs review. See session.json."
                     else -> "Saved ${take.cameras.size} camera recordings."
                 },
@@ -228,20 +294,123 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 }
             }.awaitAll()
         }
-        val manifest = JSONObject().apply {
-            put("requested_at_utc", take.requestedAt.toString())
-            put("finalized_at_utc", Instant.now().toString())
-            put("shared_start_host_elapsed_ns", take.startedHostNs ?: JSONObject.NULL)
-            put("shared_stop_host_elapsed_ns", stopHostNs ?: JSONObject.NULL)
-            put("hardware_sync_verified", false)
-            put("setup_error", setupProblem ?: JSONObject.NULL)
-            put("cameras", JSONArray(summaries))
+        val cutoffNs = take.startMatch?.timestamps?.maxOrNull()?.takeIf {
+            setupProblem == null && take.startedHostNs != null && take.cameras.size > 1
         }
+        val trimReport = cutoffNs?.let {
+            JSONObject()
+                .put("common_start_host_elapsed_ns", it)
+                .put("selection", "minimum_spread_around_latest_start")
+                .put("status", "pending")
+        }
+        val trimmed = cutoffNs?.let { cutoff ->
+            // A power loss during trimming can leave a recoverable original take.
+            val originalManifest = takeManifest(take, summaries, setupProblem, stopHostNs, trimReport)
+            if (!writeManifest(take.folder, originalManifest)) return null
+            mutableUi.update { it.copy(message = "Trimming videos to the shared start…") }
+            try {
+                TakeStartTrimmer(context).trim(take.folder, summaries, cutoff).also { result ->
+                    trimReport?.put("status", "completed")
+                    trimReport?.put("output_first_frame_spread_ns", result.firstFrameSpreadNs)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                // A failed filesystem rollback leaves the pending manifest for startup recovery.
+                if (error is StartTrimRecoveryException) {
+                    Log.w("TrinetStream", "Start trimming could not restore the original folders", error)
+                    return null
+                }
+                take.trimFailed = true
+                trimReport?.put("status", "failed")
+                trimReport?.put("error", reason(error))
+                null
+            }
+        }
+        val manifest = takeManifest(take, trimmed?.cameras ?: summaries, setupProblem, stopHostNs, trimReport)
+        if (!writeManifest(take.folder, manifest)) {
+            runCatching { trimmed?.files?.rollback() }.onFailure {
+                Log.w("TrinetStream", "Could not restore the original folders after a manifest failure", it)
+            }
+            return null
+        }
+        runCatching { trimmed?.files?.discard() }.onFailure {
+            Log.w("TrinetStream", "Could not remove temporary start-trim files", it)
+        }
+        take.folder.walkTopDown().filter { it.name == ALIGNMENT_CALIBRATION_FILE }.forEach { it.delete() }
+        return take.folder
+    }
+
+    private fun takeManifest(
+        take: Take,
+        cameras: List<JSONObject>,
+        setupProblem: String?,
+        stopHostNs: Long?,
+        trimReport: JSONObject?,
+    ): JSONObject = JSONObject().apply {
+        put("requested_at_utc", take.requestedAt.toString())
+        put("finalized_at_utc", Instant.now().toString())
+        put("shared_start_host_elapsed_ns", take.startedHostNs ?: JSONObject.NULL)
+        put("shared_stop_host_elapsed_ns", stopHostNs ?: JSONObject.NULL)
+        put("warmup_end_host_elapsed_ns", take.warmupDeadlineNs ?: JSONObject.NULL)
+        put("start_keyframe_candidates", take.startCandidateCounts?.let(::JSONArray) ?: JSONObject.NULL)
+        put("start_alignment", take.startMatch?.let { match ->
+            JSONObject().apply {
+                put("clock", "host_elapsed_realtime")
+                put("base_camera", take.cameras[match.baseCamera].folder.name)
+                put("target_skew_ns", TARGET_START_SKEW_NS)
+                put("matched_skew_ns", match.skewNs)
+                put("within_target", match.skewNs <= TARGET_START_SKEW_NS)
+                put("offsets_from_base_ns", JSONArray(match.timestamps.map { it - match.timestamps[match.baseCamera] }))
+                put("first_frames_host_elapsed_ns", JSONArray(match.timestamps))
+                put("confirmed", take.startedHostNs != null)
+            }
+        } ?: JSONObject.NULL)
+        put("start_postprocessing", trimReport ?: JSONObject.NULL)
+        put("hardware_sync_verified", false)
+        put("setup_error", setupProblem ?: JSONObject.NULL)
+        put("cameras", JSONArray(cameras))
+    }
+
+    private fun writeManifest(folder: File, manifest: JSONObject): Boolean {
+        val atomicManifest = AtomicFile(File(folder, "session.json"))
+        val contents = manifest.toString(2).toByteArray(Charsets.UTF_8)
+        try {
+            val output = atomicManifest.startWrite()
+            try {
+                output.write(contents)
+                atomicManifest.finishWrite(output)
+            } catch (error: Exception) {
+                atomicManifest.failWrite(output)
+                throw error
+            }
+            check(atomicManifest.readFully().contentEquals(contents)) { "Could not verify the saved session manifest." }
+        } catch (error: Exception) {
+            Log.w("TrinetStream", "Could not save the session manifest", error)
+            return false
+        }
+        return true
+    }
+
+    private fun recoverSavedTake(folder: File): Boolean {
+        val manifestFile = File(folder, "session.json")
+        if (!manifestFile.isFile) return false
         return try {
-            File(take.folder, "session.json").writeText(manifest.toString(2))
-            take.folder
-        } catch (_: Exception) {
-            null
+            val manifest = JSONObject(manifestFile.readText())
+            val report = manifest.optJSONObject("start_postprocessing")
+            val files = StartTrimFiles(folder)
+            if (report?.optString("status") == "pending") {
+                files.rollback()
+                report.put("status", "interrupted")
+                report.put("error", "Trimming was interrupted. The original recordings were restored.")
+                writeManifest(folder, manifest)
+            } else {
+                files.discard()
+                true
+            }
+        } catch (error: Exception) {
+            Log.w("TrinetStream", "Could not recover ${folder.name}", error)
+            false
         }
     }
 
@@ -252,12 +421,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val output = checkNotNull(context.contentResolver.openOutputStream(destination, "wt"))
                 ZipOutputStream(output.buffered()).use { zip ->
-                    zip.setLevel(Deflater.NO_COMPRESSION)
-                    for (file in take.walkTopDown().filter { it.isFile }) {
-                        zip.putNextEntry(ZipEntry("${take.name}/${file.relativeTo(take).invariantSeparatorsPath}"))
-                        file.inputStream().buffered().use { it.copyTo(zip) }
-                        zip.closeEntry()
-                    }
+                    writeTakeZip(take, zip)
                 }
                 message("Take exported.")
             } catch (error: Exception) {
@@ -300,9 +464,16 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         val requestedAt: Instant,
         val cameras: MutableList<CameraWorker> = mutableListOf(),
         var startedHostNs: Long? = null,
+        var warmupDeadlineNs: Long? = null,
+        var startMatch: StartFrameMatch? = null,
+        var startCandidateCounts: List<Int>? = null,
+        var trimFailed: Boolean = false,
     )
 
     private companion object {
+        const val WARMUP_MS = 5_000L
+        const val ALIGN_TIMEOUT_MS = 8_000L
+        const val MATCH_SETTLE_MS = 1_500L
         const val START_TIMEOUT_MS = 18_000L
         const val STOP_TIMEOUT_MS = 12_000L
         val SESSION_TIME: DateTimeFormatter =

@@ -13,7 +13,10 @@ internal class H264RecordingFilter {
     var skippedFrames = 0L
         private set
 
-    fun forRecording(annexB: ByteArray): ByteArray? {
+    var isKeyframe = false
+        private set
+
+    fun forRecording(annexB: ByteArray, includeKeyframeConfiguration: Boolean = false): ByteArray? {
         val nals = NalParser.splitNalUnits(annexB)
         val currentSps = nals.lastOrNull { it.h264Type == 7 }
         val currentPps = nals.lastOrNull { it.h264Type == 8 }
@@ -33,11 +36,12 @@ internal class H264RecordingFilter {
             if (currentSps != null || currentPps != null) needsKeyframe = true
             return null
         }
-        if (!needsKeyframe) return annexB
+        isKeyframe = slices.any { it.h264Type == 5 }
+        if (!needsKeyframe && !(isKeyframe && includeKeyframeConfiguration)) return annexB
 
         val savedSps = sps
         val savedPps = pps
-        if (savedSps == null || savedPps == null || slices.none { it.h264Type == 5 }) {
+        if (savedSps == null || savedPps == null || !isKeyframe) {
             skippedFrames++
             return null
         }

@@ -25,6 +25,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -40,20 +41,34 @@ internal class CameraRecording(
     probeEnabled: Boolean,
     private val onStatus: (String) -> Unit,
     private val onFailure: (String) -> Unit,
-    private val onReady: () -> Unit,
+    private val onReady: (Long) -> Unit,
+    private val onCandidate: (Long) -> Unit,
+    private val onRecording: (Long) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val recorderReady = CompletableDeferred<Pair<TrinetRecorder, RecordingHandle>>()
+    private val firstFrameSelection = CompletableDeferred<Long>()
+    private val frames = Channel<BufferedFrame>(BUFFER_FRAME_LIMIT)
+    private val queuedBytes = AtomicLong()
+    private var writerJob: Job? = null
+    @Volatile private var warmupDeadlineNs = Long.MAX_VALUE
+    private var bufferOverflow = false
+    private var recorderRejectedFrames = 0L
     private val lastFrameNs = AtomicLong()
+    private val lastSavedFrameNs = AtomicLong()
     private val videoFilter = H264RecordingFilter()
     private val probe = if (probeEnabled) ByteArrayOutputStream() else null
     private val hostTimes = File(folder, "host_frame_times.csv")
     private var probeFull = false
     private var probeUnits = 0
     private var accessUnits = 0L
+    private var firstInputHostNs: Long? = null
+    private var firstInputPtsUs: Long? = null
+    private var lastInputPtsUs: Long? = null
+    private var nonincreasingInputPts = 0L
     private var firstHostFrameNs = 0L
     private var expectsAudio = false
     private var firmware: String? = null
+    private var calibrationBlob: ByteArray? = null
     private var device: TrinetDevice? = null
     private var session: TrinetSession? = null
     private var handle: RecordingHandle? = null
@@ -61,20 +76,35 @@ internal class CameraRecording(
     @Volatile private var lastSdkError: String? = null
     @Volatile private var problem: String? = null
 
+    private data class BufferedFrame(
+        val annexB: ByteArray,
+        val ptsUs: Long,
+        val hostNs: Long,
+        val keyframe: Boolean,
+    )
+
+    fun arm(deadlineNs: Long) {
+        warmupDeadlineNs = deadlineNs
+    }
+
+    fun commit(firstFrameNs: Long) {
+        firstFrameSelection.complete(firstFrameNs)
+    }
+
     fun start() {
         onStatus("Starting stream")
         val usb = checkNotNull(context.getSystemService(UsbManager::class.java))
         val usbDevice = checkNotNull(usb.deviceList[usbName]) { "USB camera disconnected." }
         val camera = TrinetDevice(usbDevice, usb).also { device = it }
         val stream = camera.open(
-            SessionConfig(width = 3840, height = 1080, fps = CAPTURE_FPS, fallbackWidth = 1920, fallbackHeight = 1080),
+            SessionConfig(width = 1920, height = 1080, fps = CAPTURE_FPS, fallbackWidth = 1920, fallbackHeight = 1080),
         ).also { session = it }
         val generationCode = camera.getGeneration()
         val generation = TrinetGeneration.fromCode(generationCode)
         expectsAudio = generation.hasAudio
         firmware = camera.getFirmwareVersion()
         val info = camera.info
-        val calibration = camera.getCalibrationBlob()
+        val calibration = camera.getCalibrationBlob().also { calibrationBlob = it }
 
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             stream.errors.collect { error ->
@@ -92,63 +122,151 @@ internal class CameraRecording(
         }
 
         check(stream.start()) { lastSdkError ?: "The SDK could not start the H.264 stream." }
-        val recorder = TrinetRecorder(
-            rootDir = folder,
-            width = stream.negotiatedWidth,
-            height = stream.negotiatedHeight,
-            fps = CAPTURE_FPS,
-            sampleRateHz = generation.nominalImuRateHz,
-            device = TrinetRecorder.DeviceMeta(
-                vendorId = info.vendorId,
-                productId = info.productId,
-                serial = info.serial,
-                firmwareVersion = firmware,
-                generation = generationCode,
-                calibrationBlob = calibration,
-            ),
+        val width = stream.negotiatedWidth
+        val height = stream.negotiatedHeight
+        val recorderMeta = TrinetRecorder.DeviceMeta(
+            vendorId = info.vendorId,
+            productId = info.productId,
+            serial = info.serial,
+            firmwareVersion = firmware,
+            generation = generationCode,
+            calibrationBlob = calibration,
         )
-        val recording = recorder.start().also { handle = it }
-        recorderReady.complete(recorder to recording)
-        scope.launch {
-            recording.state.collect { state ->
-                if (state is RecordingState.Failed) noteProblem(reason(state.error))
-            }
+        writerJob = scope.launch {
+            writeFrames(width, height, generation.nominalImuRateHz, recorderMeta)
         }
         scope.launch {
             while (true) {
                 delay(1000)
                 val lastFrame = lastFrameNs.get()
+                val lastSavedFrame = lastSavedFrameNs.get()
+                val now = SystemClock.elapsedRealtimeNanos()
                 when {
                     usb.deviceList[usbName] == null -> noteProblem("USB disconnected")
-                    lastFrame != 0L && SystemClock.elapsedRealtimeNanos() - lastFrame >= STALL_NS ->
+                    lastFrame != 0L && now - lastFrame >= STALL_NS ->
                         noteProblem("Video stalled during recording")
+                    lastSavedFrame != 0L && now - lastSavedFrame >= STALL_NS ->
+                        noteProblem("No video frames were saved in the last six seconds")
                 }
             }
         }
     }
 
-    private suspend fun collectFrames(stream: TrinetSession) {
+    private suspend fun writeFrames(
+        width: Int,
+        height: Int,
+        sampleRateHz: Int,
+        metadata: TrinetRecorder.DeviceMeta,
+    ) {
         try {
-            hostTimes.bufferedWriter().use { times ->
-                times.appendLine("frame_index,host_elapsed_ns")
-                stream.frames.collect { frame ->
-                    val receivedAt = SystemClock.elapsedRealtimeNanos()
-                    observeAccessUnit(frame.annexB)
-                    val accessUnit = videoFilter.forRecording(frame.annexB) ?: return@collect
-                    val (recorder, recording) = recorderReady.await()
-                    val previous = recording.state.value as? RecordingState.Active ?: return@collect
-                    recorder.submitAccessUnit(accessUnit, frame.ptsUs)
-                    val state = recording.state.value as? RecordingState.Active ?: return@collect
-                    if (state.rejectedFrames > previous.rejectedFrames) videoFilter.rejectUnit()
-                    if (state.frameCount == previous.frameCount) return@collect
-                    times.appendLine("${previous.frameCount},$receivedAt")
-                    lastFrameNs.set(receivedAt)
-                    if (firstHostFrameNs == 0L) {
-                        firstHostFrameNs = receivedAt
-                        onStatus("${stream.negotiatedWidth}×${stream.negotiatedHeight} streaming")
-                        onReady()
-                    }
+            val selectedNs = firstFrameSelection.await()
+            writeSelectedFrames(selectedNs, width, height, sampleRateHz, metadata)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            noteProblem(reason(error))
+        } finally {
+            frames.cancel()
+        }
+    }
+
+    private fun createRecorder(
+        width: Int,
+        height: Int,
+        sampleRateHz: Int,
+        metadata: TrinetRecorder.DeviceMeta,
+    ) = TrinetRecorder(
+        rootDir = folder,
+        width = width,
+        height = height,
+        fps = CAPTURE_FPS,
+        sampleRateHz = sampleRateHz,
+        device = metadata,
+    )
+
+    private suspend fun writeSelectedFrames(
+        selectedNs: Long,
+        width: Int,
+        height: Int,
+        sampleRateHz: Int,
+        metadata: TrinetRecorder.DeviceMeta,
+    ) {
+        val recorder = createRecorder(width, height, sampleRateHz, metadata)
+        val recording = recorder.start().also { handle = it }
+        var needsKeyframe = true
+        hostTimes.bufferedWriter().use { times ->
+            times.appendLine("frame_index,host_elapsed_ns")
+            for (frame in frames) {
+                queuedBytes.addAndGet(-frame.annexB.size.toLong())
+                if (frame.hostNs < selectedNs || (needsKeyframe && !frame.keyframe)) continue
+                val previous = recording.state.value.requireActive()
+                if (previous.frameCount == 0L) {
+                    check(frame.hostNs == selectedNs) { "The selected starting keyframe is missing." }
                 }
+                recorder.submitAccessUnit(frame.annexB, frame.ptsUs)
+                val state = recording.state.value.requireActive()
+                if (state.rejectedFrames > previous.rejectedFrames) {
+                    recorderRejectedFrames += state.rejectedFrames - previous.rejectedFrames
+                    needsKeyframe = true
+                }
+                if (state.frameCount == previous.frameCount) {
+                    check(previous.frameCount > 0L) { "Recorder rejected the selected starting keyframe." }
+                    continue
+                }
+                needsKeyframe = false
+                times.appendLine("${previous.frameCount},${frame.hostNs}")
+                lastSavedFrameNs.set(SystemClock.elapsedRealtimeNanos())
+                if (previous.frameCount == 0L) {
+                    firstHostFrameNs = frame.hostNs
+                    onStatus("${width}×${height} recording")
+                    onRecording(frame.hostNs)
+                }
+            }
+        }
+        check(firstHostFrameNs != 0L) { "The selected starting keyframe did not reach the recorder." }
+    }
+
+    private fun RecordingState.requireActive(): RecordingState.Active {
+        if (this is RecordingState.Failed) throw error
+        return this as? RecordingState.Active ?: error("Recorder is no longer active.")
+    }
+
+    private suspend fun collectFrames(stream: TrinetSession) {
+        var buffering = false
+        try {
+            stream.frames.collect { frame ->
+                val receivedAt = SystemClock.elapsedRealtimeNanos()
+                observeAccessUnit(frame.annexB)
+                if (lastInputPtsUs?.let { frame.ptsUs <= it } == true) nonincreasingInputPts++
+                lastInputPtsUs = frame.ptsUs
+                if (lastFrameNs.getAndSet(receivedAt) == 0L) {
+                    firstInputHostNs = receivedAt
+                    firstInputPtsUs = frame.ptsUs
+                    onStatus("Receiving video")
+                    onReady(receivedAt)
+                }
+                val eligible = receivedAt >= warmupDeadlineNs
+                val accessUnit = videoFilter.forRecording(frame.annexB, includeKeyframeConfiguration = eligible)
+                    ?: return@collect
+                if (!eligible || bufferOverflow) return@collect
+                val keyframe = videoFilter.isKeyframe
+                if (!buffering && !keyframe) return@collect
+                val buffered = BufferedFrame(
+                    accessUnit, frame.ptsUs, receivedAt, keyframe,
+                )
+                val bytes = queuedBytes.addAndGet(accessUnit.size.toLong())
+                val result = if (bytes <= BUFFER_BYTE_LIMIT) frames.trySend(buffered) else null
+                if (result?.isSuccess != true) {
+                    queuedBytes.addAndGet(-accessUnit.size.toLong())
+                    if (result?.isClosed != true) {
+                        bufferOverflow = true
+                        frames.close()
+                        noteProblem("The recording buffer filled. This camera stopped accepting frames.")
+                    }
+                    return@collect
+                }
+                buffering = true
+                if (keyframe && !firstFrameSelection.isCompleted) onCandidate(receivedAt)
             }
         } catch (error: CancellationException) {
             throw error
@@ -159,6 +277,8 @@ internal class CameraRecording(
 
     suspend fun finish(): JSONObject {
         framesJob?.cancelAndJoin()
+        frames.close()
+        if (firstFrameSelection.isCompleted) writerJob?.join() else writerJob?.cancelAndJoin()
         scope.cancel()
         val recording = handle
         val stream = session
@@ -176,7 +296,13 @@ internal class CameraRecording(
         val stopped = recording?.state?.value as? RecordingState.Stopped
         val tracks = recording?.videoFile?.let(::mediaTracks)
         val probeFile = saveProbe()
-        if (videoFilter.incompleteUnits > 0) {
+        if (stopped != null) {
+            calibrationBlob?.takeIf { it.isNotEmpty() }?.let { bytes ->
+                runCatching { File(stopped.folder, ALIGNMENT_CALIBRATION_FILE).writeBytes(bytes) }
+                    .onFailure { Log.w("TrinetStream", "Could not stage camera calibration for trimming", it) }
+            }
+        }
+        if (videoFilter.incompleteUnits + recorderRejectedFrames > 0) {
             noteProblem("Incomplete H.264 frames were skipped. Video and sensor data may have gaps.")
         }
         val timing = recording?.takeIf { stopped != null }?.let(::checkTiming)
@@ -208,7 +334,15 @@ internal class CameraRecording(
             put("audio_track", tracks?.audio ?: JSONObject.NULL)
             put("requested_fps", CAPTURE_FPS)
             put("input_access_units", accessUnits)
-            put("incomplete_h264_units", videoFilter.incompleteUnits)
+            put("input_timestamps", JSONObject().apply {
+                put("first_host_elapsed_ns", firstInputHostNs ?: JSONObject.NULL)
+                put("last_host_elapsed_ns", lastFrameNs.get().takeIf { it != 0L } ?: JSONObject.NULL)
+                put("first_sdk_pts_us", firstInputPtsUs ?: JSONObject.NULL)
+                put("last_sdk_pts_us", lastInputPtsUs ?: JSONObject.NULL)
+                put("nonincreasing_sdk_pts", nonincreasingInputPts)
+            })
+            put("incomplete_h264_units", videoFilter.incompleteUnits + recorderRejectedFrames)
+            put("recording_buffer_overflow", bufferOverflow)
             put("h264_frames_skipped_until_keyframe", videoFilter.skippedFrames)
             put("raw_h264_prefix", probeFile?.relativeTo(takeFolder)?.invariantSeparatorsPath ?: JSONObject.NULL)
             put("raw_h264_access_units", probeUnits)
@@ -314,6 +448,8 @@ internal class CameraRecording(
 
     private companion object {
         const val CAPTURE_FPS = 30
+        const val BUFFER_FRAME_LIMIT = 300
+        const val BUFFER_BYTE_LIMIT = 32L * 1024L * 1024L
         const val STALL_NS = 6_000_000_000L
         const val PROBE_MAX_BYTES = 8 * 1024 * 1024
         const val PROBE_MAX_UNITS = 150
