@@ -8,9 +8,11 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import com.panoculon.trinet.sdk.playback.ImuFileReader
 import com.panoculon.trinet.sdk.playback.VtsFileReader
 import com.panoculon.trinet.sdk.recording.ImuFileWriter
@@ -145,7 +147,13 @@ internal class TakeStartTrimmer(private val context: Context) {
     @OptIn(UnstableApi::class)
     private suspend fun exportClip(source: File, output: File, startUs: Long) = withContext(Dispatchers.Main) {
         val completion = CompletableDeferred<Unit>()
+        val encoderFactory = DefaultEncoderFactory.Builder(context)
+            .setRequestedVideoEncoderSettings(
+                VideoEncoderSettings.Builder().setBitrate(TRIMMED_VIDEO_BITRATE_BPS).build(),
+            )
+            .build()
         val transformer = Transformer.Builder(context)
+            .setEncoderFactory(encoderFactory)
             .setVideoMimeType(MediaFormat.MIMETYPE_VIDEO_AVC)
             .setEnsureFileStartsOnVideoFrameEnabled(true)
             .addListener(object : Transformer.Listener {
@@ -173,6 +181,10 @@ internal class TakeStartTrimmer(private val context: Context) {
     }
 
     private data class VideoTrack(val frames: Int, val selectedPtsUs: Long, val firstIsKeyframe: Boolean, val audio: Boolean)
+
+    private companion object {
+        const val TRIMMED_VIDEO_BITRATE_BPS = 15_000_000
+    }
 }
 
 internal data class HostTrim(val removedFrames: Int, val firstHostNs: Long)
