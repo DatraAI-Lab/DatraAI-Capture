@@ -10,7 +10,9 @@ import android.util.AtomicFile
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import com.panoculon.trinet.sdk.device.DeviceDiscovery
+import com.panoculon.trinet.sdk.device.TrinetDevice
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +20,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -26,6 +29,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -40,12 +47,13 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.zip.ZipOutputStream
 
-enum class CapturePhase { IDLE, STARTING, RECORDING, SAVING }
+enum class CapturePhase { IDLE, STARTING, ASSIGNING, RECORDING, SAVING }
 
 data class CameraStatus(
     val id: String,
     val label: String,
     val detail: String,
+    val warnings: List<String> = emptyList(),
 )
 
 data class CaptureUi(
@@ -55,6 +63,7 @@ data class CaptureUi(
     val message: String? = null,
     val takes: List<File> = emptyList(),
     val exporting: Boolean = false,
+    val preview: CameraPreview? = null,
 )
 
 class CaptureViewModel(application: Application) : AndroidViewModel(application) {
@@ -67,6 +76,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     val ui: StateFlow<CaptureUi> = mutableUi.asStateFlow()
     private var activeTake: Take? = null
     private var startup: Job? = null
+    @Volatile private var previewResult: CompletableDeferred<Map<Int, CameraRole>?>? = null
 
     init {
         scope.launch {
@@ -120,6 +130,22 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                         check(allowed) { "USB access was not granted for ${device.deviceName}." }
                     }
 
+                    val roles = assignCameraRoles(attached)
+                    if (roles == null) {
+                        mutableUi.update { it.copy(phase = CapturePhase.IDLE) }
+                        return@withLock
+                    }
+                    check(cameras().map { it.deviceName } == attached.map { it.deviceName }) {
+                        "The connected cameras changed. Open preview again to assign their positions."
+                    }
+                    mutableUi.update { state ->
+                        state.copy(
+                            message = "Opening USB cameras…",
+                            cameras = state.cameras.mapIndexed { index, camera ->
+                                camera.copy(label = roles.getValue(index).label, detail = "Opening camera")
+                            },
+                        )
+                    }
                     val requestedAt = Instant.now()
                     val folder = File(root, "session_${SESSION_TIME.format(requestedAt)}")
                     check(!folder.exists() && folder.mkdirs()) { "Unable to create the recording folder." }
@@ -127,12 +153,16 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                     take = newTake
                     val candidates = Channel<Pair<Int, Long>>(Channel.UNLIMITED)
                     for ((index, device) in attached.withIndex()) {
-                        val cameraFolder = File(folder, "camera_${index + 1}")
+                        val role = roles.getValue(index)
+                        val cameraFolder = File(folder, role.folderName)
                         check(cameraFolder.mkdir()) { "Unable to create ${cameraFolder.name}." }
                         val usbName = device.deviceName
                         newTake.cameras += CameraWorker(
-                            context, index, usbName, cameraFolder,
-                            onStatus = { detail -> updateCamera(usbName, detail) },
+                            context, index, usbName, cameraFolder, role.label,
+                            onStatus = { detail -> updateCamera(usbName) { it.copy(detail = detail) } },
+                            onWarning = { warning ->
+                                updateCamera(usbName) { it.copy(warnings = (it.warnings + warning).distinct()) }
+                            },
                             onCandidate = { timestamp -> candidates.trySend(index to timestamp) },
                             onFailure = { error -> candidates.close(error) },
                         )
@@ -198,6 +228,74 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun assignCameraRoles(devices: List<UsbDevice>): Map<Int, CameraRole>? = coroutineScope {
+        val result = CompletableDeferred<Map<Int, CameraRole>?>()
+        previewResult = result
+        mutableUi.update {
+            it.copy(phase = CapturePhase.ASSIGNING, message = null, preview = CameraPreview(devices.size))
+        }
+        val viewing = launch {
+            mutableUi.map { it.preview?.selectedIndex }.distinctUntilChanged().collectLatest { index ->
+                if (index == null) return@collectLatest
+                try {
+                    TrinetDevice(devices[index], usb).use { device ->
+                        val stream = device.open(captureStreamConfig())
+                        check(stream.start()) { "Could not start the camera preview." }
+                        check(withTimeoutOrNull(START_TIMEOUT_MS) { stream.frames.first() } != null) {
+                            "The camera did not send video for preview."
+                        }
+                        updatePreview(index) { it.copy(stream = stream) }
+                        awaitCancellation()
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    updatePreview(index) { it.copy(stream = null, error = reason(error)) }
+                }
+            }
+        }
+        try {
+            result.await()
+        } finally {
+            previewResult = null
+            mutableUi.update { it.copy(phase = CapturePhase.STARTING, preview = null) }
+            withContext(NonCancellable) { viewing.cancelAndJoin() }
+        }
+    }
+
+    fun selectPreview(index: Int) {
+        mutableUi.update { state ->
+            val preview = state.preview ?: return@update state
+            if (index !in 0 until preview.cameraCount || index == preview.selectedIndex) return@update state
+            state.copy(preview = preview.copy(selectedIndex = index, stream = null, error = null))
+        }
+    }
+
+    fun setPreviewRole(role: CameraRole) {
+        mutableUi.update { state ->
+            val preview = state.preview ?: return@update state
+            if (preview.stream == null) return@update state
+            val roles = preview.roles.filterValues { it != role } + (preview.selectedIndex to role)
+            state.copy(preview = preview.copy(roles = roles))
+        }
+    }
+
+    fun confirmPreview() {
+        val preview = mutableUi.value.preview ?: return
+        if (preview.roles.size == preview.cameraCount) previewResult?.complete(preview.roles)
+    }
+
+    fun cancelPreview() {
+        previewResult?.complete(null)
+    }
+
+    private fun updatePreview(index: Int, change: (CameraPreview) -> CameraPreview) {
+        mutableUi.update { state ->
+            val preview = state.preview ?: return@update state
+            if (preview.selectedIndex == index) state.copy(preview = change(preview)) else state
+        }
+    }
+
     private suspend fun awaitStartMatch(
         candidates: Channel<Pair<Int, Long>>,
         take: Take,
@@ -257,7 +355,8 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 message = when {
                     saved == null -> "Session manifest could not be saved. Camera files may still exist."
                     take.trimFailed -> "Saved original recordings. Start trimming failed. See session.json."
-                    problem -> "Saved a take that needs review. See session.json."
+                    problem || it.cameras.any { camera -> camera.warnings.isNotEmpty() } ->
+                        "Saved a take that needs review. See session.json."
                     else -> "Saved ${take.cameras.size} camera recordings."
                 },
                 takes = (listOfNotNull(saved) + it.takes).distinct(),
@@ -436,10 +535,10 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     private fun cameras(): List<UsbDevice> =
         DeviceDiscovery.connectedDevices(context).sortedBy { it.deviceName }
 
-    private fun updateCamera(usbName: String, detail: String) {
+    private fun updateCamera(usbName: String, change: (CameraStatus) -> CameraStatus) {
         mutableUi.update { state ->
             state.copy(cameras = state.cameras.map {
-                if (it.id == usbName) it.copy(detail = detail) else it
+                if (it.id == usbName) change(it) else it
             })
         }
     }

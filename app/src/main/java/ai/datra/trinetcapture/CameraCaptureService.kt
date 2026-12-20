@@ -53,6 +53,7 @@ abstract class CameraCaptureService : Service() {
                                 folder = File(checkNotNull(data.getString(FOLDER))),
                                 probeEnabled = data.getBoolean(PROBE),
                                 onStatus = { detail -> client.sendText(STATUS, detail) },
+                                onWarning = { detail -> client.sendText(WARNING, detail) },
                                 onFailure = { detail -> client.sendText(FAILED, detail) },
                                 onReady = { client.sendTime(READY, it) },
                                 onCandidate = { client.sendTime(CANDIDATE, it) },
@@ -121,11 +122,12 @@ internal class CameraWorker(
     index: Int,
     val usbName: String,
     val folder: File,
+    val label: String,
     private val onStatus: (String) -> Unit,
+    private val onWarning: (String) -> Unit,
     private val onCandidate: (Long) -> Unit,
     private val onFailure: (Throwable) -> Unit,
 ) {
-    val label = "Camera ${index + 1}"
     private val serviceClass = SERVICES[index]
     private val connected = CompletableDeferred<Messenger>()
     private val ready = CompletableDeferred<Long>()
@@ -139,6 +141,7 @@ internal class CameraWorker(
         val text = message.data.getString(TEXT)
         when (message.what) {
             STATUS -> if (problem == null && text != null) onStatus(text)
+            WARNING -> if (text != null) onWarning(text)
             READY -> ready.complete(message.data.getLong(TIME))
             CANDIDATE -> onCandidate(message.data.getLong(TIME))
             RECORDING -> recording.complete(message.data.getLong(TIME))
@@ -190,7 +193,7 @@ internal class CameraWorker(
     fun fail(detail: String) {
         if (problem == null) {
             problem = detail
-            onStatus(detail)
+            onWarning(detail)
             onFailure(IllegalStateException("$label — $detail"))
         }
         val error = IllegalStateException("$label — $detail")
@@ -256,4 +259,5 @@ private const val ARM = 7
 private const val CANDIDATE = 8
 private const val COMMIT = 9
 private const val RECORDING = 10
+private const val WARNING = 11
 private const val TIME = "time_ns"

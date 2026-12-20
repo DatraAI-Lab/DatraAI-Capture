@@ -76,6 +76,11 @@ class MainActivity : ComponentActivity() {
                     exportTake = take
                     createExport.launch("${take.name}.zip")
                 }
+                ui.preview?.let { preview ->
+                    CameraPreviewDialog(
+                        preview, model::selectPreview, model::setPreviewRole, model::confirmPreview, model::cancelPreview,
+                    )
+                }
             }
         }
     }
@@ -126,7 +131,16 @@ private fun CaptureScreen(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         Text(camera.label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        Text(camera.detail, modifier = Modifier.weight(2f), style = MaterialTheme.typography.bodyMedium)
+                        Column(Modifier.weight(2f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(camera.detail, style = MaterialTheme.typography.bodyMedium)
+                            camera.warnings.forEach { warning ->
+                                Text(
+                                    warning,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -144,6 +158,7 @@ private fun CaptureScreen(
                 ) { Text("Stop and save") }
                 CapturePhase.STARTING, CapturePhase.SAVING ->
                     LinearProgressIndicator(Modifier.fillMaxWidth())
+                CapturePhase.ASSIGNING -> Unit
             }
             ui.message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             if (ui.takes.isNotEmpty()) {

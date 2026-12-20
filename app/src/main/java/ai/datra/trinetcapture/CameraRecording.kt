@@ -29,6 +29,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -40,6 +41,7 @@ internal class CameraRecording(
     private val folder: File,
     probeEnabled: Boolean,
     private val onStatus: (String) -> Unit,
+    private val onWarning: (String) -> Unit,
     private val onFailure: (String) -> Unit,
     private val onReady: (Long) -> Unit,
     private val onCandidate: (Long) -> Unit,
@@ -65,6 +67,7 @@ internal class CameraRecording(
     private var firstInputPtsUs: Long? = null
     private var lastInputPtsUs: Long? = null
     private var nonincreasingInputPts = 0L
+    private var inputPtsGaps = 0L
     private var firstHostFrameNs = 0L
     private var expectsAudio = false
     private var firmware: String? = null
@@ -75,6 +78,7 @@ internal class CameraRecording(
     private var framesJob: Job? = null
     @Volatile private var lastSdkError: String? = null
     @Volatile private var problem: String? = null
+    private val liveWarnings = linkedSetOf<String>()
 
     private data class BufferedFrame(
         val annexB: ByteArray,
@@ -97,7 +101,7 @@ internal class CameraRecording(
         val usbDevice = checkNotNull(usb.deviceList[usbName]) { "USB camera disconnected." }
         val camera = TrinetDevice(usbDevice, usb).also { device = it }
         val stream = camera.open(
-            SessionConfig(width = 1920, height = 1080, fps = CAPTURE_FPS, fallbackWidth = 1920, fallbackHeight = 1080),
+            captureStreamConfig(),
         ).also { session = it }
         val generationCode = camera.getGeneration()
         val generation = TrinetGeneration.fromCode(generationCode)
@@ -147,6 +151,10 @@ internal class CameraRecording(
                         noteProblem("Video stalled during recording")
                     lastSavedFrame != 0L && now - lastSavedFrame >= STALL_NS ->
                         noteProblem("No video frames were saved in the last six seconds")
+                }
+                val health = stream.health.value
+                if (firstFrameSelection.isCompleted && hasStreamErrors(health, stream.droppedFrames)) {
+                    noteWarning("The SDK reported corrupt, dropped, or oversized video data.")
                 }
             }
         }
@@ -208,6 +216,7 @@ internal class CameraRecording(
                 if (state.rejectedFrames > previous.rejectedFrames) {
                     recorderRejectedFrames += state.rejectedFrames - previous.rejectedFrames
                     needsKeyframe = true
+                    noteWarning("The recorder rejected incomplete H.264 data.")
                 }
                 if (state.frameCount == previous.frameCount) {
                     check(previous.frameCount > 0L) { "Recorder rejected the selected starting keyframe." }
@@ -237,7 +246,15 @@ internal class CameraRecording(
             stream.frames.collect { frame ->
                 val receivedAt = SystemClock.elapsedRealtimeNanos()
                 observeAccessUnit(frame.annexB)
-                if (lastInputPtsUs?.let { frame.ptsUs <= it } == true) nonincreasingInputPts++
+                lastInputPtsUs?.let { previousPtsUs ->
+                    val deltaUs = frame.ptsUs - previousPtsUs
+                    if (deltaUs <= 0) nonincreasingInputPts++
+                    val gap = deltaUs > GAP_NS / 1_000L
+                    if (gap) inputPtsGaps++
+                    if (firstFrameSelection.isCompleted && (deltaUs <= 0 || gap)) {
+                        noteWarning("Incoming video timestamps have gaps or are out of order.")
+                    }
+                }
                 lastInputPtsUs = frame.ptsUs
                 if (lastFrameNs.getAndSet(receivedAt) == 0L) {
                     firstInputHostNs = receivedAt
@@ -246,8 +263,12 @@ internal class CameraRecording(
                     onReady(receivedAt)
                 }
                 val eligible = receivedAt >= warmupDeadlineNs
+                val incompleteBefore = videoFilter.incompleteUnits
                 val accessUnit = videoFilter.forRecording(frame.annexB, includeKeyframeConfiguration = eligible)
-                    ?: return@collect
+                if (firstFrameSelection.isCompleted && videoFilter.incompleteUnits > incompleteBefore) {
+                    noteWarning("The camera sent incomplete H.264 data.")
+                }
+                if (accessUnit == null) return@collect
                 if (!eligible || bufferOverflow) return@collect
                 val keyframe = videoFilter.isKeyframe
                 if (!buffering && !keyframe) return@collect
@@ -317,9 +338,7 @@ internal class CameraRecording(
         } else if (expectsAudio && !tracks.audio) {
             noteProblem("This camera normally provides audio, but the AAC track is missing")
         }
-        if (health != null && (health.corruptFrames > 0 || health.oversizeFrames > 0 || dropped > 0 ||
-                (health.native?.packetErrors ?: 0L) > 0L)
-        ) {
+        if (health != null && hasStreamErrors(health, dropped)) {
             noteProblem("The SDK reported corrupt, dropped, or oversize data")
         }
         val takeFolder = checkNotNull(folder.parentFile)
@@ -340,7 +359,10 @@ internal class CameraRecording(
                 put("first_sdk_pts_us", firstInputPtsUs ?: JSONObject.NULL)
                 put("last_sdk_pts_us", lastInputPtsUs ?: JSONObject.NULL)
                 put("nonincreasing_sdk_pts", nonincreasingInputPts)
+                put("sdk_pts_gaps_above_threshold", inputPtsGaps)
+                put("sdk_pts_gap_threshold_ms", GAP_NS / 1_000_000L)
             })
+            put("live_capture_warnings", synchronized(this@CameraRecording) { JSONArray(liveWarnings.toList()) })
             put("incomplete_h264_units", videoFilter.incompleteUnits + recorderRejectedFrames)
             put("recording_buffer_overflow", bufferOverflow)
             put("h264_frames_skipped_until_keyframe", videoFilter.skippedFrames)
@@ -351,6 +373,11 @@ internal class CameraRecording(
             put("timing", timing ?: JSONObject.NULL)
             put("error", problem ?: JSONObject.NULL)
         }
+    }
+
+    @Synchronized
+    private fun noteWarning(detail: String) {
+        if (liveWarnings.add(detail)) onWarning(detail)
     }
 
     @Synchronized
@@ -411,6 +438,10 @@ internal class CameraRecording(
         null
     }
 
+    private fun hasStreamErrors(health: StreamHealth, sessionDropped: Long): Boolean =
+        health.corruptFrames > 0 || health.oversizeFrames > 0 || health.droppedFrames > 0 ||
+            sessionDropped > 0 || (health.native?.packetErrors ?: 0L) > 0L
+
     private fun healthReport(health: StreamHealth, sessionDropped: Long): JSONObject = JSONObject().apply {
         put("transport", health.transport.toString())
         put("fps_in_last_snapshot", health.fpsIn.takeIf { it.isFinite() } ?: JSONObject.NULL)
@@ -447,7 +478,6 @@ internal class CameraRecording(
 
 
     private companion object {
-        const val CAPTURE_FPS = 30
         const val BUFFER_FRAME_LIMIT = 300
         const val BUFFER_BYTE_LIMIT = 32L * 1024L * 1024L
         const val STALL_NS = 6_000_000_000L
@@ -455,6 +485,11 @@ internal class CameraRecording(
         const val PROBE_MAX_UNITS = 150
     }
 }
+
+private const val CAPTURE_FPS = 30
+
+internal fun captureStreamConfig() =
+    SessionConfig(width = 1920, height = 1080, fps = CAPTURE_FPS, fallbackWidth = 1920, fallbackHeight = 1080)
 
 private const val GAP_NS = 100_000_000L
 
