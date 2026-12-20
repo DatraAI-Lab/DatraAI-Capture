@@ -6,6 +6,8 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.AtomicFile
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -69,6 +72,7 @@ data class CaptureUi(
 class CaptureViewModel(application: Application) : AndroidViewModel(application) {
     private val context: Context = application
     private val usb = checkNotNull(context.getSystemService(UsbManager::class.java))
+    private val vibrator = context.getSystemService(Vibrator::class.java)
     private val root = File(context.filesDir, "recordings")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operation = Mutex()
@@ -76,6 +80,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     val ui: StateFlow<CaptureUi> = mutableUi.asStateFlow()
     private var activeTake: Take? = null
     private var startup: Job? = null
+    private var lastWarningVibrationMs: Long? = null
     @Volatile private var previewResult: CompletableDeferred<Map<Int, CameraRole>?>? = null
 
     init {
@@ -160,9 +165,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                         newTake.cameras += CameraWorker(
                             context, index, usbName, cameraFolder, role.label,
                             onStatus = { detail -> updateCamera(usbName) { it.copy(detail = detail) } },
-                            onWarning = { warning ->
-                                updateCamera(usbName) { it.copy(warnings = (it.warnings + warning).distinct()) }
-                            },
+                            onWarning = { warning -> warnCamera(usbName, warning) },
                             onCandidate = { timestamp -> candidates.trySend(index to timestamp) },
                             onFailure = { error -> candidates.close(error) },
                         )
@@ -212,6 +215,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                     mutableUi.update { it.copy(phase = CapturePhase.RECORDING, message = detail) }
                 } catch (error: Exception) {
                     val detail = reason(error)
+                    if (take != null && error !is CancellationException) vibrateForWarning()
                     val incomplete = withContext(NonCancellable) {
                         take?.let { finalizeTake(it, detail) }
                     }
@@ -349,6 +353,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         activeTake = null
         val saved = finalizeTake(take, stopHostNs = stopHostNs)
         val problem = take.cameras.any { it.problem != null }
+        if (saved == null || take.trimFailed) vibrateForWarning()
         mutableUi.update {
             it.copy(
                 phase = CapturePhase.IDLE,
@@ -543,6 +548,35 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun warnCamera(usbName: String, warning: String) {
+        val previous = mutableUi.getAndUpdate { state ->
+            if (state.phase == CapturePhase.IDLE) return@getAndUpdate state
+            state.copy(cameras = state.cameras.map { camera ->
+                if (camera.id == usbName && warning !in camera.warnings) {
+                    camera.copy(warnings = camera.warnings + warning)
+                } else {
+                    camera
+                }
+            })
+        }
+        if (previous.phase != CapturePhase.IDLE &&
+            previous.cameras.any { it.id == usbName && warning !in it.warnings }
+        ) {
+            vibrateForWarning()
+        }
+    }
+
+    @Synchronized
+    private fun vibrateForWarning() {
+        val device = vibrator ?: return
+        if (!device.hasVibrator()) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastWarningVibrationMs?.let { now - it < WARNING_VIBRATION_COOLDOWN_MS } == true) return
+        lastWarningVibrationMs = now
+        runCatching { device.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 150, 100, 150), -1)) }
+            .onFailure { Log.w("TrinetStream", "Could not play recording warning vibration", it) }
+    }
+
     private fun message(text: String) = mutableUi.update { it.copy(message = text) }
     private fun reason(error: Throwable): String = error.message ?: error.javaClass.simpleName
 
@@ -575,6 +609,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         const val MATCH_SETTLE_MS = 1_500L
         const val START_TIMEOUT_MS = 18_000L
         const val STOP_TIMEOUT_MS = 12_000L
+        const val WARNING_VIBRATION_COOLDOWN_MS = 1_200L
         val SESSION_TIME: DateTimeFormatter =
             DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss_SSS'Z'").withZone(ZoneOffset.UTC)
     }
